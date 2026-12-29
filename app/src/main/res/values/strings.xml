@@ -1,0 +1,32 @@
+<resources>
+    <string name="app_name">Puzzles</string>
+
+    <!-- Стартовый экран -->
+    <string name="app_title_banner">PUZZLES</string>
+    <string name="btn_open_image">Открыть изображение</string>
+
+    <!-- Экран настроек -->
+    <string name="cd_puzzle_preview">Превью пазла</string>
+    <string name="label_cols_count">Кусков по горизонтали: %1$d</string>
+    <string name="label_rows_count">Кусков по вертикали: %1$d</string>
+    <string name="label_tab_shape">Тип уха</string>
+    <string name="btn_other_photo">Другое фото</string>
+    <string name="btn_start_game">Начать (%1$d)</string>
+
+    <!-- Типы ушек -->
+    <string name="tab_shape_square_simple">Простые квадраты</string>
+    <string name="tab_shape_triangle">Треугольное ухо</string>
+    <string name="tab_shape_square">Квадратное ухо</string>
+    <string name="tab_shape_semicircle">Полукруглое ухо</string>
+    <string name="tab_shape_teardrop">Каплевидное ухо</string>
+
+    <!-- Игровой экран -->
+    <string name="victory_title">ПАЗЛ СОБРАН!</string>
+    <string name="btn_to_menu">В меню</string>
+
+    <!-- Эмодзи-иконки кнопок (не требуют перевода) -->
+    <string name="icon_open_image" translatable="false">🖼️</string>
+    <string name="icon_other_photo" translatable="false">🔄</string>
+    <string name="icon_start_game" translatable="false">🧩</string>
+    <string name="icon_to_menu" translatable="false">🏠</string>
+</resources>
