@@ -1,6 +1,7 @@
 package com.puzzles
 
 import android.graphics.Bitmap
+import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -13,19 +14,25 @@ import androidx.compose.ui.graphics.asImageBitmap
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.random.Random
+import android.graphics.LinearGradient
+import android.graphics.Shader
 
 class PuzzlePiece(
     val id: Int,
     val row: Int,
     val col: Int,
-    val image: ImageBitmap,
-    val path: Path,         // Контур детали в координатах её холста (для фаски и тени)
-    val baseWidth: Float,   // Ширина базовой ячейки (без ушек)
-    val baseHeight: Float,  // Высота базовой ячейки (без ушек)
-    val pad: Float,         // Запас холста под выступы со всех сторон
-    var currentX: Float,    // Координата X базовой ячейки (без учета pad)
-    var currentY: Float,    // Координата Y базовой ячейки (без учета pad)
-    var groupId: Int = id
+    val rawImage: Bitmap,       // Чистая картинка без фаски (эталон для перерисовки)
+    val composedBitmap: Bitmap, // Мутабельный буфер: rawImage + запеченная фаска
+    var image: ImageBitmap,     // Compose-обертка над composedBitmap для быстрой отрисовки
+    val path: Path,             // Контур детали в координатах её холста (для фаски и тени)
+    val baseWidth: Float,       // Ширина базовой ячейки (без ушек)
+    val baseHeight: Float,      // Высота базовой ячейки (без ушек)
+    val pad: Float,             // Запас холста под выступы со всех сторон
+    var currentX: Float,        // Координата X базовой ячейки (без учета pad)
+    var currentY: Float,        // Координата Y базовой ячейки (без учета pad)
+    var groupId: Int = id,
+    var needsRedraw: Boolean = true, // Признак того, что фаску нужно перерисовать под текущий зум
+    var renderedZoom: Float = 0f     // Зум, для которого фаска запечена в последний раз
 )
 
 fun generatePuzzle(
@@ -96,6 +103,8 @@ fun generatePuzzle(
                 piecePath = piecePath
             )
 
+            val composedBitmap = pieceBitmap.copy(Bitmap.Config.ARGB_8888, true)
+
             val margin = 16f
             val maxX = (boardWidth - pieceW - margin).coerceAtLeast(margin)
             val maxY = (boardHeight - pieceH - margin).coerceAtLeast(margin)
@@ -103,21 +112,27 @@ fun generatePuzzle(
             val randomX = margin + random.nextFloat() * (maxX - margin).coerceAtLeast(1f)
             val randomY = margin + random.nextFloat() * (maxY - margin).coerceAtLeast(1f)
 
-            pieces.add(
-                PuzzlePiece(
-                    id = idCounter,
-                    row = row,
-                    col = col,
-                    image = pieceBitmap.asImageBitmap(),
-                    path = piecePath,
-                    baseWidth = pieceW.toFloat(),
-                    baseHeight = pieceH.toFloat(),
-                    pad = pad.toFloat(),
-                    currentX = randomX,
-                    currentY = randomY,
-                    groupId = idCounter++
-                )
+            val piece = PuzzlePiece(
+                id = idCounter,
+                row = row,
+                col = col,
+                rawImage = pieceBitmap,
+                composedBitmap = composedBitmap,
+                image = pieceBitmap.asImageBitmap(),
+                path = piecePath,
+                baseWidth = pieceW.toFloat(),
+                baseHeight = pieceH.toFloat(),
+                pad = pad.toFloat(),
+                currentX = randomX,
+                currentY = randomY,
+                groupId = idCounter++,
+                needsRedraw = true,
+                renderedZoom = 0f
             )
+
+            piece.bakeBevel(zoom = 1f)
+
+            pieces.add( piece )
         }
     }
 
@@ -290,49 +305,164 @@ fun PuzzlePiece.contains(x: Float, y: Float): Boolean {
 // Проверяем, что пиксель под пальцем не прозрачный
     return Color.alpha(bmp.getPixel(localX, localY)) > 20
 }
+
 fun tryMergeGroups(
     pieces: List<PuzzlePiece>,
     movedGroupId: Int,
     threshold: Float = 45f
 ): Boolean {
     var mergedAny = false
-    val movedGroup = pieces.filter { it.groupId == movedGroupId }
+    var currentGroupId = movedGroupId
 
-    for (piece in movedGroup) {
-        val neighbors = pieces.filter { other ->
-            other.groupId != piece.groupId &&
-                    (abs(other.row - piece.row) + abs(other.col - piece.col) == 1)
-        }
+    while (true) {
+        var mergedInPass = false
+        val currentGroup = pieces.filter { it.groupId == currentGroupId }
 
-        for (neighbor in neighbors) {
-            val expectedDx = (neighbor.col - piece.col) * piece.baseWidth
-            val expectedDy = (neighbor.row - piece.row) * piece.baseHeight
+        outer@ for (piece in currentGroup) {
+            val neighbors = pieces.filter { other ->
+                other.groupId != currentGroupId &&
+                        (abs(other.row - piece.row) + abs(other.col - piece.col) == 1)
+            }
 
-            val actualDx = neighbor.currentX - piece.currentX
-            val actualDy = neighbor.currentY - piece.currentY
+            for (neighbor in neighbors) {
+                val expectedDx = (neighbor.col - piece.col) * piece.baseWidth
+                val expectedDy = (neighbor.row - piece.row) * piece.baseHeight
 
-            val distanceError = hypot(actualDx - expectedDx, actualDy - expectedDy)
+                val actualDx = neighbor.currentX - piece.currentX
+                val actualDy = neighbor.currentY - piece.currentY
 
-            if (distanceError <= threshold) {
-                val targetXForPiece = neighbor.currentX - expectedDx
-                val targetYForPiece = neighbor.currentY - expectedDy
-                val snapShiftX = targetXForPiece - piece.currentX
-                val snapShiftY = targetYForPiece - piece.currentY
+                val distanceError = hypot(actualDx - expectedDx, actualDy - expectedDy)
 
-                val targetGroupId = neighbor.groupId
-                val oldGroupId = piece.groupId
+                if (distanceError <= threshold) {
+                    val targetGroupId = neighbor.groupId
 
-                pieces.filter { it.groupId == oldGroupId }.forEach { p ->
-                    p.currentX += snapShiftX
-                    p.currentY += snapShiftY
-                    p.groupId = targetGroupId
+                    // Объединяем обе группы под общим targetGroupId
+                    pieces.filter { it.groupId == currentGroupId }.forEach { p ->
+                        p.groupId = targetGroupId
+                    }
+
+                    // Выравниваем ВСЮ объединённую группу строго по целым пикселям от якорного куска,
+                    // чтобы исключить любые сдвиги на 1-2 пикселя между соседними деталями
+                    val unifiedGroup = pieces.filter { it.groupId == targetGroupId }
+                    val anchor = unifiedGroup.minBy { it.row * 1000 + it.col }
+                    val anchorX = kotlin.math.round(anchor.currentX)
+                    val anchorY = kotlin.math.round(anchor.currentY)
+
+                    unifiedGroup.forEach { p ->
+                        p.currentX = anchorX + (p.col - anchor.col) * p.baseWidth
+                        p.currentY = anchorY + (p.row - anchor.row) * p.baseHeight
+                    }
+
+                    currentGroupId = targetGroupId
+                    mergedAny = true
+                    mergedInPass = true
+                    break@outer
                 }
-
-                mergedAny = true
-                tryMergeGroups(pieces, targetGroupId, threshold)
-                return true
             }
         }
+
+        if (!mergedInPass) break
     }
+
     return mergedAny
+}
+
+// Переиспользуемая кисть для мгновенной перезаписи пикселей без создания новых объектов
+private val copySrcPaint = Paint().apply {
+    xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC)
+}
+
+/**
+ * Запекает фаску в мутабельный composedBitmap с учетом текущего масштаба (zoom).
+ * Не создает новых Bitmap в памяти, перезаписывая существующий буфер.
+ */
+/*fun PuzzlePiece.bakeBevel(zoom: Float) {
+    val canvas = android.graphics.Canvas(composedBitmap)
+
+    // 1. Восстанавливаем чистую картинку без фаски
+    canvas.drawBitmap(rawImage, 0f, 0f, copySrcPaint)
+
+    val safeZoom = zoom.coerceAtLeast(1f)
+    val bevelRadius = (minOf(baseWidth, baseHeight) * 0.03f).coerceIn(2.5f, 5f)
+    // Удваиваем толщину, так как внешняя половина штриха срежется через clipPath
+    val bevelStroke = ((bevelRadius * 1.4f) / safeZoom).coerceAtLeast(2.2f)
+    val bevelShift = (bevelRadius * 0.5f) / safeZoom
+
+    val highlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = bevelStroke
+        color = android.graphics.Color.argb(190, 255, 255, 255)
+    }
+
+    val shadePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = bevelStroke
+        color = android.graphics.Color.argb(170, 0, 0, 0)
+    }
+
+    val save = canvas.save()
+    canvas.clipPath(path)
+    canvas.translate(bevelShift, bevelShift)
+    canvas.drawPath(path, highlightPaint)
+    canvas.translate(-2f * bevelShift, -2f * bevelShift)
+    canvas.drawPath(path, shadePaint)
+    canvas.restoreToCount(save)
+
+    // Обновляем ImageBitmap-обертку, чтобы Compose гарантированно увидел новые пиксели на GPU
+    image = composedBitmap.asImageBitmap()
+    renderedZoom = safeZoom
+    needsRedraw = false
+}*/
+
+fun PuzzlePiece.bakeBevel(zoom: Float) {
+    val canvas = android.graphics.Canvas(composedBitmap)
+
+    // 1. Восстанавливаем чистую картинку без фаски
+    canvas.drawBitmap(rawImage, 0f, 0f, copySrcPaint)
+
+    val safeZoom = zoom.coerceAtLeast(1f)
+    val bevelRadius = (minOf(baseWidth, baseHeight) * 0.026f).coerceIn(2f, 4.2f)
+    val bevelStroke = ((bevelRadius * 1.15f) / safeZoom).coerceAtLeast(1.8f)
+    val bevelShift = (bevelRadius * 0.45f) / safeZoom
+
+    // Мягкий полупрозрачный блик сверху-слева
+    val highlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = bevelStroke
+        color = android.graphics.Color.argb(105, 255, 255, 255)
+    }
+
+    // Мягкая полупрозрачная теневая кромка снизу-справа
+    val shadePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = bevelStroke
+        color = android.graphics.Color.argb(95, 0, 0, 0)
+    }
+
+    val save = canvas.save()
+    canvas.clipPath(path)
+
+    // Сначала рисуем чуть более широкий и совсем легкий переход (имитация мягкого скоса)
+    val softHighlightPaint = Paint(highlightPaint).apply {
+        strokeWidth = bevelStroke * 1.8f
+        color = android.graphics.Color.argb(45, 255, 255, 255)
+    }
+    val softShadePaint = Paint(shadePaint).apply {
+        strokeWidth = bevelStroke * 1.8f
+        color = android.graphics.Color.argb(40, 0, 0, 0)
+    }
+
+    canvas.translate(bevelShift, bevelShift)
+    canvas.drawPath(path, softHighlightPaint)
+    canvas.drawPath(path, highlightPaint)
+
+    canvas.translate(-2f * bevelShift, -2f * bevelShift)
+    canvas.drawPath(path, softShadePaint)
+    canvas.drawPath(path, shadePaint)
+
+    canvas.restoreToCount(save)
+
+    image = composedBitmap.asImageBitmap()
+    renderedZoom = safeZoom
+    needsRedraw = false
 }

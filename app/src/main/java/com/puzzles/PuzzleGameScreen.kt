@@ -33,13 +33,11 @@ import androidx.compose.ui.unit.sp
 private const val MAX_ZOOM = 2f
 
 private fun clampPan(pan: Offset, zoom: Float, boardWidth: Float, boardHeight: Float): Offset {
-    if (zoom <= 1f) return Offset.Zero
+    if (zoom <= 1f)
+        return Offset.Zero
     val maxPanX = boardWidth * (zoom - 1f) / 2f
     val maxPanY = boardHeight * (zoom - 1f) / 2f
-    return Offset(
-        pan.x.coerceIn(-maxPanX, maxPanX),
-        pan.y.coerceIn(-maxPanY, maxPanY)
-    )
+    return Offset(pan.x.coerceIn(-maxPanX, maxPanX), pan.y.coerceIn(-maxPanY, maxPanY))
 }
 
 @Composable
@@ -162,6 +160,9 @@ fun PuzzleGameScreen(
                         var prevCentroid: Offset? = null
                         var prevDistance = 0f
                         var lastSingle: Offset? = null
+                        // Опорная точка для перемещения поля одним пальцем по пустому месту
+                        var singleStartPos: Offset? = if (startGroupId == null) down.position else null
+                        var hadMultiTouch = false
 
                         while (true) {
                             val event = awaitPointerEvent()
@@ -169,15 +170,17 @@ fun PuzzleGameScreen(
                             if (pressed.isEmpty()) break
 
                             if (pressed.size >= 2) {
+                                hadMultiTouch = true
                                 // Два пальца: зум и сдвиг. Перетаскивание детали прекращаем
                                 if (dragGroupId != null) {
                                     dragGroupId = null
                                     activeGroupId = null
                                 }
                                 lastSingle = null
+                                singleStartPos = null
 
                                 val centroid = pressed.fold(Offset.Zero) { acc, c -> acc + c.position } /
-                                    pressed.size.toFloat()
+                                        pressed.size.toFloat()
                                 val distance = pressed.fold(0f) { acc, c ->
                                     acc + (c.position - centroid).getDistance()
                                 } / pressed.size
@@ -190,9 +193,9 @@ fun PuzzleGameScreen(
                                     // Точка поля под центром пальцев остаётся на месте
                                     val anchoredPan = Offset(
                                         centroid.x - boardCenter.x -
-                                            (prevC.x - boardCenter.x - pan.x) * ratio,
+                                                (prevC.x - boardCenter.x - pan.x) * ratio,
                                         centroid.y - boardCenter.y -
-                                            (prevC.y - boardCenter.y - pan.y) * ratio
+                                                (prevC.y - boardCenter.y - pan.y) * ratio
                                     )
                                     zoom = newZoom
                                     pan = clampPan(anchoredPan, newZoom, boardWidth, boardHeight)
@@ -207,15 +210,28 @@ fun PuzzleGameScreen(
                                 prevDistance = 0f
                                 val prev = lastSingle
                                 lastSingle = change.position
+
                                 if (dragGroupId != null && prev != null) {
+                                    // 1. Перетаскивание группы кусочков пазла
                                     if (!pastSlop &&
                                         (change.position - down.position).getDistance() > touchSlop
                                     ) {
                                         pastSlop = true
                                     }
                                     if (pastSlop) {
-                                        // Движение пальца переводим из экрана в координаты поля
                                         moveGroup(dragGroupId, (change.position - prev) / zoom)
+                                        change.consume()
+                                        redrawTrigger++
+                                    }
+                                } else if (dragGroupId == null && zoom > 1f && !hadMultiTouch) {
+                                    // 2. Перемещение игрового поля одним пальцем по пустому месту при zoom > 1
+                                    val anchor = singleStartPos ?: change.position.also { singleStartPos = it }
+                                    if (!pastSlop && (change.position - anchor).getDistance() > touchSlop) {
+                                        pastSlop = true
+                                    }
+                                    if (pastSlop && prev != null) {
+                                        val delta = change.position - prev
+                                        pan = clampPan(pan + delta, zoom, boardWidth, boardHeight)
                                         change.consume()
                                         redrawTrigger++
                                     }
@@ -225,13 +241,24 @@ fun PuzzleGameScreen(
 
                         if (dragGroupId != null && pastSlop) {
                             tryMergeGroups(pieces, dragGroupId)
+
+                            val finalGroup = pieces.filter { it.groupId == dragGroupId }
+                            if (finalGroup.isNotEmpty()) {
+                                val anchor = finalGroup.minBy { it.row * 1000 + it.col }
+                                val baseX = kotlin.math.round(anchor.currentX)
+                                val baseY = kotlin.math.round(anchor.currentY)
+                                finalGroup.forEach { p ->
+                                    p.currentX = baseX + (p.col - anchor.col) * p.baseWidth
+                                    p.currentY = baseY + (p.row - anchor.row) * p.baseHeight
+                                }
+                            }
                         }
                         activeGroupId = null
                         onBoardChanged()
                         redrawTrigger++
                     }
                 }
-        ) {
+        ) {/*
             // 1. Фон рисуется без зума: волокна и виньетка всегда как при зуме 1
             drawRect(brush = woodBrush)
 
@@ -316,7 +343,72 @@ fun PuzzleGameScreen(
                         drawPieceBevel(piece)
                     }
                 }
+            } */
+
+            // 1. Фон рисуется без зума: волокна и виньетка всегда как при зуме 1
+            drawRect(brush = woodBrush)
+
+            // 2. Мягкий эффект "настольной лампы" (светлее в центре, темнее по краям)
+            drawRect(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        Color.White.copy(alpha = 0.06f),
+                        Color.Transparent,
+                        Color.Black.copy(alpha = 0.35f)
+                    ),
+                    center = center,
+                    radius = maxOf(size.width, size.height) * 0.75f
+                )
+            )
+
+            @Suppress("UNUSED_EXPRESSION")
+            redrawTrigger
+
+            if (pieces.isEmpty()) return@Canvas
+
+            pieceShadowPaint.maskFilter = BlurMaskFilter(16f / zoom, BlurMaskFilter.Blur.NORMAL)
+
+            fun drawPieceImage(piece: PuzzlePiece) {
+                // Временная заглушка до подключения поэтапного пересоздания при зуме:
+                // считаем, что текущая запеченная текстура актуальна
+                if (piece.needsRedraw) {
+                    piece.needsRedraw = false
+                }
+                drawImage(
+                    image = piece.image,
+                    topLeft = Offset(piece.currentX - piece.pad, piece.currentY - piece.pad)
+                )
             }
+
+            fun drawPieceShadow(piece: PuzzlePiece) {
+                drawIntoCanvas { canvas ->
+                    val native = canvas.nativeCanvas
+                    val save = native.save()
+                    native.translate(piece.currentX - piece.pad, piece.currentY - piece.pad)
+                    native.drawPath(piece.path, pieceShadowPaint)
+                    native.restoreToCount(save)
+                }
+            }
+
+            withTransform({
+                translate(pan.x, pan.y)
+                scale(zoom, zoom, pivot = center)
+            }) {
+                // 1. Сначала рисуем все НЕАКТИВНЫЕ кусочки (только один быстрый drawImage на кусок!)
+                pieces.filter { it.groupId != activeGroupId }.forEach { piece ->
+                    drawPieceImage(piece)
+                }
+
+                // 2. Затем рисуем АКТИВНУЮ группу: сначала тень, затем сами картинки
+                val activePieces = pieces.filter { it.groupId == activeGroupId }
+                if (activePieces.isNotEmpty()) {
+                    activePieces.forEach { drawPieceShadow(it) }
+                    activePieces.forEach { piece ->
+                        drawPieceImage(piece)
+                    }
+                }
+            }
+
         }
 
         // Плашка победы (появляется только когда все куски объединились в одну группу)
