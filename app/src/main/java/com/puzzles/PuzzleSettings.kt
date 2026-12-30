@@ -7,6 +7,7 @@ import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
 import androidx.annotation.StringRes
+import kotlin.random.Random
 
 enum class TabShape(@StringRes val titleRes: Int) {
     SQUARE_SIMPLE(R.string.tab_shape_square_simple),
@@ -20,7 +21,9 @@ data class PuzzleConfig(
     val bitmap: Bitmap,
     val cols: Int = 4,
     val rows: Int = 6,
-    val tabShape: TabShape = TabShape.SQUARE_SIMPLE
+    val tabShape: TabShape = TabShape.SQUARE_SIMPLE,
+    // Зерно случайности: с ним нарезка деталей одинакова после поворота экрана
+    val seed: Long = Random.nextLong()
 )
 
 fun loadScaledBitmap(context: Context, uri: Uri, maxDimension: Int = 1200): Bitmap? {

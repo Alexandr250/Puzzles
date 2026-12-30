@@ -1,49 +1,64 @@
 package com.puzzles
 
 import android.graphics.Bitmap
+import android.graphics.BlurMaskFilter
+import android.graphics.Paint
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.tooling.preview.Preview
-import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.dp
-import kotlin.math.roundToInt
-import androidx.compose.foundation.border
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.RectangleShape
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.sp
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+private const val MAX_ZOOM = 2f
+
+private fun clampPan(pan: Offset, zoom: Float, boardWidth: Float, boardHeight: Float): Offset {
+    if (zoom <= 1f) return Offset.Zero
+    val maxPanX = boardWidth * (zoom - 1f) / 2f
+    val maxPanY = boardHeight * (zoom - 1f) / 2f
+    return Offset(
+        pan.x.coerceIn(-maxPanX, maxPanX),
+        pan.y.coerceIn(-maxPanY, maxPanY)
+    )
+}
 
 @Composable
 fun PuzzleGameScreen(
-    config: PuzzleConfig,
+    board: GameBoard?,
+    onPrepareBoard: (boardWidth: Float, boardHeight: Float) -> Unit,
+    onBoardChanged: () -> Unit,
     onExitClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    initialSelectedIndex: Int? = null,
-    initialCompleted: Boolean = false
+    modifier: Modifier = Modifier
 ) {
     // Системная кнопка/жест "Назад" возвращает на экран настроек
     BackHandler(onBack = onExitClick)
 
-    val pieces = remember { mutableStateListOf<PuzzlePiece>() }
     var activeGroupId by remember { mutableStateOf<Int?>(null) }
     var redrawTrigger by remember { mutableIntStateOf(0) }
 
-    // Пазл собран, когда все кусочки принадлежат одной общей группе
-    val isCompleted = pieces.isNotEmpty() && pieces.map { it.groupId }.distinct().size == 1
+    // Зум и сдвиг поля: screen = center + pan + (board - center) * zoom
+    var zoom by remember { mutableFloatStateOf(1f) }
+    var pan by remember { mutableStateOf(Offset.Zero) }
 
     BoxWithConstraints(
         modifier = modifier
@@ -52,21 +67,24 @@ fun PuzzleGameScreen(
     ) {
         val boardWidth = constraints.maxWidth.toFloat()
         val boardHeight = constraints.maxHeight.toFloat()
+        val boardCenter = Offset(boardWidth / 2f, boardHeight / 2f)
 
-        LaunchedEffect(config, boardWidth, boardHeight) {
-            if (boardWidth > 0 && boardHeight > 0 && pieces.isEmpty()) {
-                pieces.addAll(generatePuzzle(config, boardWidth, boardHeight))
-
-                // Если передан индекс для превью — выделяем этот кусочек и поднимаем наверх
-                if (initialSelectedIndex != null && initialSelectedIndex in pieces.indices) {
-                    val targetPiece = pieces[initialSelectedIndex]
-                    activeGroupId = targetPiece.groupId
-                    pieces.remove(targetPiece)
-                    pieces.add(targetPiece)
-                    redrawTrigger++
-                }
+        // Поле готовит ViewModel: новый пазл или восстановление после поворота
+        LaunchedEffect(boardWidth, boardHeight) {
+            if (boardWidth > 0f && boardHeight > 0f) {
+                onPrepareBoard(boardWidth, boardHeight)
             }
         }
+
+        val pieces: MutableList<PuzzlePiece> = board?.pieces ?: mutableListOf()
+
+        // Пазл собран, когда все кусочки принадлежат одной общей группе
+        val isCompleted = pieces.isNotEmpty() && pieces.map { it.groupId }.distinct().size == 1
+
+        fun screenToBoard(offset: Offset): Offset = Offset(
+            boardCenter.x + (offset.x - boardCenter.x - pan.x) / zoom,
+            boardCenter.y + (offset.y - boardCenter.y - pan.y) / zoom
+        )
 
         fun bringGroupToFront(offset: Offset): Int? {
             val hit = pieces.lastOrNull { it.contains(offset.x, offset.y) } ?: return null
@@ -74,83 +92,150 @@ fun PuzzleGameScreen(
             val groupPieces = pieces.filter { it.groupId == groupId }
             pieces.removeAll(groupPieces)
             pieces.addAll(groupPieces)
+            onBoardChanged()
             redrawTrigger++
             return groupId
         }
 
+        fun moveGroup(groupId: Int, dragAmount: Offset) {
+            val groupPieces = pieces.filter { it.groupId == groupId }
+            if (groupPieces.isEmpty()) return
+
+            // Вычисляем границы всей группы, чтобы не вытащить её за пределы экрана
+            val minX = groupPieces.minOf { it.currentX }
+            val minY = groupPieces.minOf { it.currentY }
+            val maxX = groupPieces.maxOf { it.currentX + it.baseWidth }
+            val maxY = groupPieces.maxOf { it.currentY + it.baseHeight }
+
+            val singlePiece = groupPieces.first()
+            val peekX = minOf(65f, singlePiece.baseWidth * 0.4f)
+            val peekY = minOf(65f, singlePiece.baseHeight * 0.4f)
+
+            val minAllowedDx = peekX - maxX
+            val maxAllowedDx = (boardWidth - peekX) - minX
+
+            val minAllowedDy = peekY - maxY
+            val maxAllowedDy = (boardHeight - peekY) - minY
+
+            val clampedDx = dragAmount.x.coerceIn(minAllowedDx, maxAllowedDx)
+            val clampedDy = dragAmount.y.coerceIn(minAllowedDy, maxAllowedDy)
+
+            groupPieces.forEach { piece ->
+                piece.currentX += clampedDx
+                piece.currentY += clampedDy
+            }
+        }
+
         val woodBrush = rememberWoodBackgroundBrush()
+
+        val bevelHighlightPaint = remember {
+            Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                color = android.graphics.Color.argb(170, 255, 255, 255)
+            }
+        }
+        val bevelShadePaint = remember {
+            Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                color = android.graphics.Color.argb(140, 0, 0, 0)
+            }
+        }
+        val pieceShadowPaint = remember {
+            Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = android.graphics.Color.argb(220, 0, 0, 0)
+            }
+        }
 
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(Unit) {
-                    detectTapGestures(
-                        onPress = { offset ->
-                            bringGroupToFront(offset)
-                        }
-                    )
-                }
-                .pointerInput(Unit) {
-                    detectDragGestures(
-                        onDragStart = { offset ->
-                            activeGroupId = bringGroupToFront(offset)
-                        },
-                        onDrag = { change, dragAmount ->
-                            change.consume()
-                            val currentGroupId = activeGroupId ?: return@detectDragGestures
-                            val groupPieces = pieces.filter { it.groupId == currentGroupId }
-                            if (groupPieces.isEmpty()) return@detectDragGestures
+                .pointerInput(board) {
+                    val touchSlop = viewConfiguration.touchSlop
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val startGroupId = bringGroupToFront(screenToBoard(down.position))
+                        var dragGroupId = startGroupId
+                        activeGroupId = startGroupId
 
-                            // Вычисляем границы всей группы, чтобы не вытащить её за пределы экрана
-                            val minX = groupPieces.minOf { it.currentX }
-                            val minY = groupPieces.minOf { it.currentY }
-                            val maxX = groupPieces.maxOf { it.currentX + it.baseWidth }
-                            val maxY = groupPieces.maxOf { it.currentY + it.baseHeight }
+                        var pastSlop = false
+                        var prevCentroid: Offset? = null
+                        var prevDistance = 0f
+                        var lastSingle: Offset? = null
 
-                            val singlePiece = groupPieces.first()
-                            val peekX = minOf(65f, singlePiece.baseWidth * 0.4f)
-                            val peekY = minOf(65f, singlePiece.baseHeight * 0.4f)
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val pressed = event.changes.filter { it.pressed }
+                            if (pressed.isEmpty()) break
 
-                            val minAllowedDx = peekX - maxX
-                            val maxAllowedDx = (boardWidth - peekX) - minX
+                            if (pressed.size >= 2) {
+                                // Два пальца: зум и сдвиг. Перетаскивание детали прекращаем
+                                if (dragGroupId != null) {
+                                    dragGroupId = null
+                                    activeGroupId = null
+                                }
+                                lastSingle = null
 
-                            val minAllowedDy = peekY - maxY
-                            val maxAllowedDy = (boardHeight - peekY) - minY
+                                val centroid = pressed.fold(Offset.Zero) { acc, c -> acc + c.position } /
+                                    pressed.size.toFloat()
+                                val distance = pressed.fold(0f) { acc, c ->
+                                    acc + (c.position - centroid).getDistance()
+                                } / pressed.size
 
-                            val clampedDx = dragAmount.x.coerceIn(minAllowedDx, maxAllowedDx)
-                            val clampedDy = dragAmount.y.coerceIn(minAllowedDy, maxAllowedDy)
-
-                            groupPieces.forEach { piece ->
-                                piece.currentX += clampedDx
-                                piece.currentY += clampedDy
-                            }
-                            redrawTrigger++
-                        },
-                        onDragEnd = {
-                            val currentGroupId = activeGroupId
-                            if (currentGroupId != null) {
-                                val merged = tryMergeGroups(pieces, currentGroupId)
-                                if (merged) {
-                                    val groupSizes = pieces.groupingBy { it.groupId }.eachCount()
-                                    /*val sorted = pieces.sortedByDescending { groupSizes[it.groupId] ?: 1 }
-                                    pieces.clear()
-                                    pieces.addAll(sorted)*/
+                                val prevC = prevCentroid
+                                if (prevC != null && prevDistance > 0f) {
+                                    val scaleFactor = if (distance > 0f) distance / prevDistance else 1f
+                                    val newZoom = (zoom * scaleFactor).coerceIn(1f, MAX_ZOOM)
+                                    val ratio = newZoom / zoom
+                                    // Точка поля под центром пальцев остаётся на месте
+                                    val anchoredPan = Offset(
+                                        centroid.x - boardCenter.x -
+                                            (prevC.x - boardCenter.x - pan.x) * ratio,
+                                        centroid.y - boardCenter.y -
+                                            (prevC.y - boardCenter.y - pan.y) * ratio
+                                    )
+                                    zoom = newZoom
+                                    pan = clampPan(anchoredPan, newZoom, boardWidth, boardHeight)
+                                }
+                                prevCentroid = centroid
+                                prevDistance = distance
+                                pressed.forEach { it.consume() }
+                                redrawTrigger++
+                            } else {
+                                val change = pressed.first()
+                                prevCentroid = null
+                                prevDistance = 0f
+                                val prev = lastSingle
+                                lastSingle = change.position
+                                if (dragGroupId != null && prev != null) {
+                                    if (!pastSlop &&
+                                        (change.position - down.position).getDistance() > touchSlop
+                                    ) {
+                                        pastSlop = true
+                                    }
+                                    if (pastSlop) {
+                                        // Движение пальца переводим из экрана в координаты поля
+                                        moveGroup(dragGroupId, (change.position - prev) / zoom)
+                                        change.consume()
+                                        redrawTrigger++
+                                    }
                                 }
                             }
-                            activeGroupId = null
-                            redrawTrigger++
-                        },
-                        onDragCancel = {
-                            activeGroupId = null
-                            redrawTrigger++
                         }
-                    )
+
+                        if (dragGroupId != null && pastSlop) {
+                            tryMergeGroups(pieces, dragGroupId)
+                        }
+                        activeGroupId = null
+                        onBoardChanged()
+                        redrawTrigger++
+                    }
                 }
         ) {
-            // 1. Рисуем фактуру коврика на весь экран
+            // 1. Фон рисуется без зума: волокна и виньетка всегда как при зуме 1
             drawRect(brush = woodBrush)
 
-            // 2. Добавляем мягкий эффект "настольной лампы" (светлее в центре, темнее по краям)
+            // 2. Мягкий эффект "настольной лампы" (светлее в центре, темнее по краям)
             drawRect(
                 brush = Brush.radialGradient(
                     colors = listOf(
@@ -166,43 +251,69 @@ fun PuzzleGameScreen(
             @Suppress("UNUSED_EXPRESSION")
             redrawTrigger
 
-            if (pieces.isNotEmpty()) {
-                // Словарь для быстрой проверки, есть ли у кусочка склеенный сосед со стороны
-                val pieceMap = pieces.associateBy { it.row to it.col }
+            if (pieces.isEmpty()) return@Canvas
 
-                // 1. Сначала рисуем все НЕАКТИВНЫЕ кусочки и их тонкие внешние границы
+            // Толщина и размытие фаски на экране не зависят от зума:
+            // внутри масштабированной системы координат делим их на zoom
+            val sample = pieces.first()
+            val bevelRadius = (minOf(sample.baseWidth, sample.baseHeight) * 0.025f).coerceIn(2f, 4f)
+            val bevelBlur = (bevelRadius * 0.4f).coerceAtLeast(1f) / zoom
+            val bevelStroke = (bevelRadius * 0.6f).coerceAtLeast(1.5f) / zoom
+            val bevelShift = bevelRadius * 0.65f / zoom
+
+            bevelHighlightPaint.strokeWidth = bevelStroke
+            bevelHighlightPaint.maskFilter = BlurMaskFilter(bevelBlur, BlurMaskFilter.Blur.NORMAL)
+            bevelShadePaint.strokeWidth = bevelStroke
+            bevelShadePaint.maskFilter = BlurMaskFilter(bevelBlur, BlurMaskFilter.Blur.NORMAL)
+            pieceShadowPaint.maskFilter = BlurMaskFilter(16f / zoom, BlurMaskFilter.Blur.NORMAL)
+
+            fun drawPieceImage(piece: PuzzlePiece) {
+                drawImage(
+                    image = piece.image,
+                    topLeft = Offset(piece.currentX - piece.pad, piece.currentY - piece.pad)
+                )
+            }
+
+            fun drawPieceBevel(piece: PuzzlePiece) {
+                drawIntoCanvas { canvas ->
+                    val native = canvas.nativeCanvas
+                    val save = native.save()
+                    native.translate(piece.currentX - piece.pad, piece.currentY - piece.pad)
+                    native.clipPath(piece.path)
+                    native.translate(bevelShift, bevelShift)
+                    native.drawPath(piece.path, bevelHighlightPaint)
+                    native.translate(-2f * bevelShift, -2f * bevelShift)
+                    native.drawPath(piece.path, bevelShadePaint)
+                    native.restoreToCount(save)
+                }
+            }
+
+            fun drawPieceShadow(piece: PuzzlePiece) {
+                drawIntoCanvas { canvas ->
+                    val native = canvas.nativeCanvas
+                    val save = native.save()
+                    native.translate(piece.currentX - piece.pad, piece.currentY - piece.pad)
+                    native.drawPath(piece.path, pieceShadowPaint)
+                    native.restoreToCount(save)
+                }
+            }
+
+            withTransform({
+                translate(pan.x, pan.y)
+                scale(zoom, zoom, pivot = center)
+            }) {
+                // Сначала рисуем все НЕАКТИВНЫЕ кусочки
                 pieces.filter { it.groupId != activeGroupId }.forEach { piece ->
-                    drawImage(
-                        image = piece.image,
-                        dstOffset = IntOffset(
-                            (piece.currentX - piece.pad).roundToInt(),
-                            (piece.currentY - piece.pad).roundToInt()
-                        )
-                    )
+                    drawPieceImage(piece)
+                    drawPieceBevel(piece)
                 }
 
                 val activePieces = pieces.filter { it.groupId == activeGroupId }
                 if (activePieces.isNotEmpty()) {
-                    val shadowOffsetX = 10f
-                    val shadowOffsetY = 14f
-
+                    activePieces.forEach { drawPieceShadow(it) }
                     activePieces.forEach { piece ->
-                        drawImage(
-                            image = piece.shadowImage,
-                            dstOffset = IntOffset(
-                                (piece.currentX - piece.pad - piece.shadowPadding).roundToInt(),
-                                (piece.currentY - piece.pad - piece.shadowPadding).roundToInt()
-                            )
-                        )
-                    }
-                    activePieces.forEach { piece ->
-                        drawImage(
-                            image = piece.image,
-                            dstOffset = IntOffset(
-                                (piece.currentX - piece.pad).roundToInt(),
-                                (piece.currentY - piece.pad).roundToInt()
-                            )
-                        )
+                        drawPieceImage(piece)
+                        drawPieceBevel(piece)
                     }
                 }
             }
@@ -272,22 +383,26 @@ fun PuzzleGameScreen(
 @Preview(showBackground = true, showSystemUi = true)
 @Composable
 fun PuzzleGamePreview() {
-    val testBitmap = remember {
-        Bitmap.createBitmap(400, 400, Bitmap.Config.ARGB_8888).apply {
+    val board = remember {
+        val testBitmap = Bitmap.createBitmap(400, 400, Bitmap.Config.ARGB_8888).apply {
             eraseColor(android.graphics.Color.parseColor("#03DAC5"))
         }
+        val config = PuzzleConfig(
+            bitmap = testBitmap,
+            cols = 3,
+            rows = 3,
+            tabShape = TabShape.TEARDROP
+        )
+        val pieces = generatePuzzle(config, 1080f, 1920f)
+        pieces.forEach { it.groupId = 0 }
+        GameBoard(config, 1080f, 1920f, pieces.toMutableList())
     }
     MaterialTheme {
         PuzzleGameScreen(
-            config = PuzzleConfig(
-                bitmap = testBitmap,
-                cols = 3,
-                rows = 3,
-                tabShape = TabShape.TEARDROP // <-- Укажите любую форму: TRIANGLE, SQUARE_TAB, SEMICIRCLE или TEARDROP
-            ),
-            onExitClick = {},
-            initialSelectedIndex = 0,
-            initialCompleted = true
+            board = board,
+            onPrepareBoard = { _, _ -> },
+            onBoardChanged = {},
+            onExitClick = {}
         )
     }
 }

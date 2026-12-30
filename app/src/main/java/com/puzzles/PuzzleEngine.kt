@@ -1,7 +1,6 @@
 package com.puzzles
 
 import android.graphics.Bitmap
-import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -20,8 +19,7 @@ class PuzzlePiece(
     val row: Int,
     val col: Int,
     val image: ImageBitmap,
-    val shadowImage: ImageBitmap,
-    val shadowPadding: Float,
+    val path: Path,         // Контур детали в координатах её холста (для фаски и тени)
     val baseWidth: Float,   // Ширина базовой ячейки (без ушек)
     val baseHeight: Float,  // Высота базовой ячейки (без ушек)
     val pad: Float,         // Запас холста под выступы со всех сторон
@@ -35,6 +33,9 @@ fun generatePuzzle(
     boardWidth: Float,
     boardHeight: Float
 ): List<PuzzlePiece> {
+    // Одно зерно на всю нарезку: формы ушек и стартовые позиции деталей
+    val random = Random(config.seed)
+
     val maxPuzzleW = boardWidth * 0.92f
     val maxPuzzleH = boardHeight * 0.92f
     val scale = minOf(
@@ -55,9 +56,9 @@ fun generatePuzzle(
 
     // Генерируем случайные направления стыков (+1 выступ, -1 выемка, 0 ровный край)
     // Вертикальные стыки между (row, col) и (row, col + 1)
-    val vTabs = Array(config.rows) { IntArray(config.cols - 1) { if (Random.nextBoolean()) 1 else -1 } }
+    val vTabs = Array(config.rows) { IntArray(config.cols - 1) { if (random.nextBoolean()) 1 else -1 } }
     // Горизонтальные стыки между (row, col) и (row + 1, col)
-    val hTabs = Array(config.rows - 1) { IntArray(config.cols) { if (Random.nextBoolean()) 1 else -1 } }
+    val hTabs = Array(config.rows - 1) { IntArray(config.cols) { if (random.nextBoolean()) 1 else -1 } }
 
     val pieces = mutableListOf<PuzzlePiece>()
     var idCounter = 0
@@ -86,32 +87,21 @@ fun generatePuzzle(
             val srcLeft = col * pieceW - pad
             val srcTop = row * pieceH - pad
 
-            val bevelSize = (minOf(pieceW, pieceH) * 0.025f).coerceIn(2f, 4f)
-            val pieceBitmap = cropAndBevelPiece(
+            val pieceBitmap = cropPiece(
                 sourceBitmap = scaledBitmap,
                 srcLeft = srcLeft,
                 srcTop = srcTop,
                 pieceWidth = totalW,
                 pieceHeight = totalH,
-                piecePath = piecePath,
-                bevelRadius = bevelSize
-            )
-
-            //val (shadowImg, shadowPad) = createPieceShadow(pieceBitmap, blurRadius = 12f)
-
-            val (shadowImg, shadowPad) = createPieceShadow(
-                piecePath = piecePath,
-                pieceWidth = totalW,
-                pieceHeight = totalH,
-                blurRadius = 16f
+                piecePath = piecePath
             )
 
             val margin = 16f
             val maxX = (boardWidth - pieceW - margin).coerceAtLeast(margin)
             val maxY = (boardHeight - pieceH - margin).coerceAtLeast(margin)
 
-            val randomX = margin + Random.nextFloat() * (maxX - margin).coerceAtLeast(1f)
-            val randomY = margin + Random.nextFloat() * (maxY - margin).coerceAtLeast(1f)
+            val randomX = margin + random.nextFloat() * (maxX - margin).coerceAtLeast(1f)
+            val randomY = margin + random.nextFloat() * (maxY - margin).coerceAtLeast(1f)
 
             pieces.add(
                 PuzzlePiece(
@@ -119,8 +109,7 @@ fun generatePuzzle(
                     row = row,
                     col = col,
                     image = pieceBitmap.asImageBitmap(),
-                    shadowImage = shadowImg,
-                    shadowPadding = shadowPad,
+                    path = piecePath,
                     baseWidth = pieceW.toFloat(),
                     baseHeight = pieceH.toFloat(),
                     pad = pad.toFloat(),
@@ -270,14 +259,13 @@ private fun addEdgeToPath(
     }
 }
 
-fun cropAndBevelPiece(
+fun cropPiece(
     sourceBitmap: Bitmap,
     srcLeft: Int,
     srcTop: Int,
     pieceWidth: Int,
     pieceHeight: Int,
-    piecePath: Path,
-    bevelRadius: Float = 3f
+    piecePath: Path
 ): Bitmap {
     val result = Bitmap.createBitmap(pieceWidth, pieceHeight, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(result)
@@ -287,72 +275,7 @@ fun cropAndBevelPiece(
     paint.xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_IN)
     canvas.drawBitmap(sourceBitmap, -srcLeft.toFloat(), -srcTop.toFloat(), paint)
     paint.xfermode = null
-    canvas.save()
-    canvas.clipPath(piecePath)
-    val blur = (bevelRadius * 0.4f).coerceAtLeast(1f)
-    val stroke = (bevelRadius * 0.6f).coerceAtLeast(1.5f)
-    val shift = bevelRadius * 0.65f
-    val highlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = stroke
-        color = Color.argb(170, 255, 255, 255)
-        maskFilter = BlurMaskFilter(blur, BlurMaskFilter.Blur.NORMAL)
-    }
-    canvas.save()
-    canvas.translate(shift, shift)
-    canvas.drawPath(piecePath, highlightPaint)
-    canvas.restore()
-    val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = stroke
-        color = Color.argb(140, 0, 0, 0)
-        maskFilter = BlurMaskFilter(blur, BlurMaskFilter.Blur.NORMAL)
-    }
-    canvas.save()
-    canvas.translate(-shift, -shift)
-    canvas.drawPath(piecePath, shadowPaint)
-    canvas.restore()
-    canvas.restore()
     return result
-}
-fun createPieceShadow(
-    piecePath: Path,
-    pieceWidth: Int,
-    pieceHeight: Int,
-    blurRadius: Float = 16f
-): Pair<ImageBitmap, Float> {
-    /*val padding = (blurRadius * 1.5f).toInt()
-    val shadowW = pieceBitmap.width + padding * 2
-    val shadowH = pieceBitmap.height + padding * 2
-    val shadowBitmap = Bitmap.createBitmap(shadowW, shadowH, Bitmap.Config.ARGB_8888)
-    val canvas = Canvas(shadowBitmap)
-    val alphaBitmap = pieceBitmap.extractAlpha()
-    val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(220, 0, 0, 0)
-        maskFilter = BlurMaskFilter(blurRadius, BlurMaskFilter.Blur.NORMAL)
-    }
-    canvas.drawBitmap(alphaBitmap, padding.toFloat(), padding.toFloat(), shadowPaint)
-    alphaBitmap.recycle()
-    return shadowBitmap.asImageBitmap() to padding.toFloat()*/
-    val padding = (blurRadius * 1.6f).toInt()
-    val shadowW = pieceWidth + padding * 2
-    val shadowH = pieceHeight + padding * 2
-
-    val shadowBitmap = Bitmap.createBitmap(shadowW, shadowH, Bitmap.Config.ARGB_8888)
-    val canvas = Canvas(shadowBitmap)
-
-    val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = Color.argb(220, 0, 0, 0)
-        maskFilter = BlurMaskFilter(blurRadius, BlurMaskFilter.Blur.NORMAL)
-    }
-
-    canvas.save()
-    canvas.translate(padding.toFloat(), padding.toFloat())
-    canvas.drawPath(piecePath, shadowPaint)
-    canvas.restore()
-
-    return shadowBitmap.asImageBitmap() to padding.toFloat()
 }
 /**
 • Точная проверка попадания пальца: учитывает форму ушек и игнорирует прозрачные углы!
